@@ -1,0 +1,1 @@
+"""VisioBeat application package."""

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "visiobeat"
+version = "0.1.0"
+description = "A camera-based music-making computer vision project"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "mediapipe>=0.10.14,<0.11",
+    "numpy>=1.26,<2",
+    "opencv-contrib-python>=4.10,<5",
+    "PySide6>=6.7,<7",
+    "pygame>=2.5,<3",
+]
+
+[project.scripts]
+visiobeat = "visiobeat.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
