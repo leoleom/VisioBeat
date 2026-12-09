@@ -1,5 +1,7 @@
 import math
+import os
 import random
+import sys
 import time
 import tkinter as tk
 import wave
@@ -8,7 +10,20 @@ from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
-from pygame import mixer
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+is_wsl = sys.platform.startswith("linux") and (
+    os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")
+)
+if is_wsl:
+    if not os.environ.get("PULSE_SERVER") and os.path.exists(
+        "/mnt/wslg/PulseServer"
+    ):
+        os.environ["PULSE_SERVER"] = "unix:/mnt/wslg/PulseServer"
+    os.environ.setdefault("SDL_AUDIODRIVER", "pulse")
+
+from pygame import error as pygame_error, mixer
+
+from .piano import PianoPressDebouncer
 
 RATE = 22050
 # Drum kit, same layout as the camera (Air Drums) version.
@@ -115,6 +130,24 @@ def make_sound(sound_id):
 
         fade = min(i / 30, (count - 1 - i) / 70, 1)
         samples.append(round(26000 * max(-1.0, min(1.0, signal)) * fade))
+
+    return mixer.Sound(buffer=samples.tobytes())
+
+
+def make_sustain_sound(midi_note):
+    """Create a seamless loop tone used while a camera finger holds a key."""
+    frequency = 440 * 2 ** ((midi_note - 69) / 12)
+    cycle_samples = max(8, round(RATE / frequency))
+    samples = array("h")
+    harmonics = (1.0, 0.42, 0.22, 0.12, 0.07, 0.04)
+
+    for index in range(cycle_samples * 16):
+        phase = math.tau * (index % cycle_samples) / cycle_samples
+        signal = sum(
+            amplitude * math.sin(phase * harmonic)
+            for harmonic, amplitude in enumerate(harmonics, start=1)
+        )
+        samples.append(round(7000 * signal))
 
     return mixer.Sound(buffer=samples.tobytes())
 
@@ -646,10 +679,13 @@ def main(start_detector=None):
         mixer.init(
             frequency=RATE, size=-16, channels=1, buffer=512, allowedchanges=0
         )
-    except mixer.error as error:
+    except pygame_error as error:
         messagebox.showerror("Audio unavailable", str(error), parent=root)
         root.destroy()
         return
+
+    mixer.set_num_channels(32)
+    mixer.set_reserved(10)
 
     # themed dropdowns
     style = ttk.Style(root)
@@ -671,6 +707,7 @@ def main(start_detector=None):
 
     sounds = {label: make_sound(label) for label in DRUMS}
     sounds.update({note: make_sound(note) for note in range(48, 85)})
+    sustain_sounds = {note: make_sustain_sound(note) for note in range(48, 85)}
 
     instrument = tk.StringVar(value="Drums")
     scale = tk.StringVar(value="C Major")
@@ -689,6 +726,10 @@ def main(start_detector=None):
     flash_jobs = {}
     keys_down = set()
     tabs = {}
+    active_piano_fingers = {}
+    held_piano_notes = set()
+    piano_press_debouncer = PianoPressDebouncer()
+    piano_off_key_since = {}
 
     def label(parent, text="", size=11, color=TEXT, bold=False):
         return tk.Label(
@@ -751,6 +792,11 @@ def main(start_detector=None):
     def add_hit(sound_id, test):
         hit_tests.append((sound_id, test))
 
+    def apply_held_key_colors():
+        for sound_id in held_piano_notes:
+            for item, _, hit in targets_by_sound.get(sound_id, ()):
+                stage.itemconfigure(item, fill=hit)
+
     def key_label(sound_id):
         """The computer-keyboard key that plays this sound right now."""
         if isinstance(sound_id, str):
@@ -760,8 +806,11 @@ def main(start_detector=None):
 
     def restore_color(sound_id):
         flash_jobs.pop(sound_id, None)
-        for item, normal, _ in targets_by_sound.get(sound_id, ()):
-            stage.itemconfigure(item, fill=normal)
+        for item, normal, hit in targets_by_sound.get(sound_id, ()):
+            stage.itemconfigure(
+                item,
+                fill=hit if sound_id in held_piano_notes else normal,
+            )
 
     def show_hit(sound_id, duration=150, replaying=False):
         name = note_name(sound_id) if isinstance(sound_id, int) else sound_id
@@ -793,6 +842,68 @@ def main(start_detector=None):
             take.append((time.perf_counter() - recording_started, sound_id))
         show_hit(sound_id)
 
+    def release_piano_finger(finger_id):
+        piano_press_debouncer.release(finger_id)
+        piano_off_key_since.pop(finger_id, None)
+        held = active_piano_fingers.pop(finger_id, None)
+        if held is None:
+            return
+
+        sound_id, channel_index = held
+        mixer.Channel(channel_index).fadeout(100)
+        if not any(note == sound_id for note, _ in active_piano_fingers.values()):
+            held_piano_notes.discard(sound_id)
+            for item, normal, _ in targets_by_sound.get(sound_id, ()):
+                stage.itemconfigure(item, fill=normal)
+
+    def release_all_piano_fingers():
+        for finger_id in tuple(active_piano_fingers):
+            release_piano_finger(finger_id)
+
+    def handle_piano_finger(finger_id, x, y, curled, channel_index):
+        if instrument.get() != "Keyboard":
+            finger_points.pop(finger_id, None)
+            release_piano_finger(finger_id)
+            return
+
+        px, py = camera_to_stage(x, y)
+        finger_points[finger_id] = {
+            "px": px,
+            "py": py,
+            "seen": time.perf_counter(),
+            "color": STICK_COLORS[channel_index % len(STICK_COLORS)],
+            "curled": curled,
+        }
+
+        if not curled:
+            release_piano_finger(finger_id)
+            return
+
+        sound_id = sound_under(px, py)
+        if not isinstance(sound_id, int) or sound_id not in sustain_sounds:
+            piano_press_debouncer.release(finger_id)
+            piano_off_key_since.setdefault(finger_id, time.perf_counter())
+            if (
+                finger_id in active_piano_fingers
+                and time.perf_counter() - piano_off_key_since[finger_id] >= 0.12
+            ):
+                release_piano_finger(finger_id)
+            return
+
+        piano_off_key_since.pop(finger_id, None)
+        if active_piano_fingers.get(finger_id) == (sound_id, channel_index):
+            return
+
+        now = time.perf_counter()
+        if not piano_press_debouncer.update(finger_id, sound_id, now):
+            return
+
+        release_piano_finger(finger_id)
+        mixer.Channel(channel_index).play(sustain_sounds[sound_id], loops=-1)
+        active_piano_fingers[finger_id] = (sound_id, channel_index)
+        held_piano_notes.add(sound_id)
+        play_sound(sound_id)
+
     def redraw_stage(event=None):
         for job in flash_jobs.values():
             root.after_cancel(job)
@@ -810,6 +921,7 @@ def main(start_detector=None):
         else:
             base = 12 * (int(octave.get()) + 1)
             draw_piano(stage, w, h, base, SCALES[scale.get()], add_target, add_hit)
+            apply_held_key_colors()
 
     def on_stage_click(event):
         root.focus_set()
@@ -839,6 +951,9 @@ def main(start_detector=None):
         redraw_stage()
 
     def select_instrument(name):
+        if name != "Keyboard":
+            release_all_piano_fingers()
+            finger_points.clear()
         instrument.set(name)
         refresh_ui()
 
@@ -1040,6 +1155,7 @@ def main(start_detector=None):
     # CAMERA: drumsticks tracked by the detector are drawn on the stage, and a
     # downward flick over a drum/key plays it (uses the same hit_tests as the mouse).
     sticks = {}        # stick id -> position, colour, armed state
+    finger_points = {}
     last_strike = {}   # sound id -> time of the last camera hit
 
     def camera_to_stage(x, y):
@@ -1090,6 +1206,40 @@ def main(start_detector=None):
                 stage.create_oval(x - 24, y - 24, x + 24, y + 24, outline=col,
                                   width=3, tags="stick")
 
+    def draw_finger_points():
+        stage.delete("finger_point")
+        if instrument.get() != "Keyboard":
+            return
+
+        now = time.perf_counter()
+        for finger_id in tuple(finger_points):
+            point = finger_points[finger_id]
+            if now - point["seen"] > 0.5:
+                del finger_points[finger_id]
+                continue
+
+            x, y, color = point["px"], point["py"], point["color"]
+            stage.create_oval(
+                x - 9,
+                y - 9,
+                x + 9,
+                y + 9,
+                fill="#FFFFFF",
+                outline=color,
+                width=3,
+                tags="finger_point",
+            )
+            if point["curled"]:
+                stage.create_oval(
+                    x - 16,
+                    y - 16,
+                    x + 16,
+                    y + 16,
+                    outline=ACCENT,
+                    width=2,
+                    tags="finger_point",
+                )
+
     def process_gestures():
         # Limit each poll so a burst of detections cannot stall the UI.
         for _ in range(32):
@@ -1100,13 +1250,19 @@ def main(start_detector=None):
 
             if isinstance(event, tuple):
                 if event[0] == "stick":
-                    handle_stick(*event[1:])
+                    if instrument.get() == "Drums":
+                        handle_stick(*event[1:])
+                elif event[0] == "finger":
+                    handle_piano_finger(*event[1:])
                 elif event[0] == "gone":
                     sticks.pop(event[1], None)
+                    finger_points.pop(event[1], None)
+                    release_piano_finger(event[1])
             elif isinstance(event, (str, int)) and event in sounds:
                 play_sound(event)
 
         draw_sticks()
+        draw_finger_points()
         root.after(16, process_gestures)
 
     def simulate_snare(event):

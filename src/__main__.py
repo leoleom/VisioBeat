@@ -1,4 +1,4 @@
-from .app import main
+from .visiobeat.app import main
 
 
 if __name__ == "__main__":
