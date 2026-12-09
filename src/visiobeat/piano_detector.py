@@ -1,0 +1,195 @@
+"""
+Camera piano hand tracker for VisioBeat.
+
+Tracks fingertips with the webcam and streams their positions to the interface,
+which draws them on the keys and decides which piano key was hit.
+This module makes no sound and knows nothing about the piano layout.
+
+Events sent through emit():
+    ("stick", stick_id, x, y, vy, color_index)
+        index-finger motion for the drum mode
+    ("finger", finger_id, x, y, curled, channel_index)
+        fingertip position and curl state for piano mode
+    ("gone", stick_id)
+        that fingertip/hand left the camera view
+
+Usage (see run_piano.py):
+    from visiobeat.interface import main
+    from visiobeat.piano_detector import start_detector
+    main(start_detector)
+"""
+import atexit
+import threading
+import time
+
+import cv2
+import mediapipe as mp
+
+from .piano import FINGER_JOINTS, finger_is_curled
+
+# ---------------- Settings ----------------
+CAM_INDEX = 0
+FRAME_W, FRAME_H = 640, 360
+SHOW_PREVIEW = False  # True = also open a separate camera window (debugging)
+
+SMOOTHING = 0.35
+PIANO_SMOOTHING = 0.65
+FINGER_EXTEND = 0.4
+
+
+def _run(emit, stop):
+    hands = mp.solutions.hands.Hands(
+        max_num_hands=2,
+        model_complexity=0,
+        min_detection_confidence=0.6,
+        min_tracking_confidence=0.5,
+    )
+    cap = cv2.VideoCapture(CAM_INDEX)
+    cap.set(
+        cv2.CAP_PROP_FOURCC,
+        cv2.VideoWriter_fourcc(*"MJPG"),
+    )
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        print(f"[piano_detector] Could not open camera {CAM_INDEX}")
+        cap.release()
+        hands.close()
+        return
+
+    state = {}
+    stick_state = {}
+    curl_states = {}
+    try:
+        while not stop.is_set():
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame = cv2.flip(frame, 1)
+            now = time.time()
+
+            result = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+            seen = set()
+            if result.multi_hand_landmarks:
+                for i, lm in enumerate(result.multi_hand_landmarks):
+                    if result.multi_handedness:
+                        label = result.multi_handedness[i].classification[0].label
+                        hand_index = 0 if label == "Left" else 1
+                    else:
+                        label = str(i)
+                        hand_index = i
+
+                    landmarks = tuple(
+                        (point.x, point.y, point.z) for point in lm.landmark
+                    )
+
+                    for fi, (finger_name, base_id, pip_id, tip_id) in enumerate(
+                        FINGER_JOINTS
+                    ):
+                        finger_id = f"{label}-{finger_name}"
+                        if finger_id in seen:
+                            finger_id += f"-{i}"
+                        seen.add(finger_id)
+
+                        tip = landmarks[tip_id]
+                        raw_x, raw_y = tip[0], tip[1]
+
+                        prev = state.get(finger_id)
+                        if prev is None or now - prev[2] > 0.25:
+                            x, y, vy = raw_x, raw_y, 0.0
+                        else:
+                            px, py, pt = prev
+                            x = PIANO_SMOOTHING * px + (1 - PIANO_SMOOTHING) * raw_x
+                            y = PIANO_SMOOTHING * py + (1 - PIANO_SMOOTHING) * raw_y
+                            vy = (y - py) / max(now - pt, 1e-3)
+                        state[finger_id] = (x, y, now)
+
+                        curled = finger_is_curled(
+                            landmarks,
+                            base_id,
+                            pip_id,
+                            tip_id,
+                            curl_states.get(finger_id, False),
+                        )
+                        curl_states[finger_id] = curled
+                        channel_index = fi * 2 + hand_index
+                        emit(("finger", finger_id, x, y, curled, channel_index))
+
+                        if finger_name == "index":
+                            base = landmarks[base_id]
+                            raw_stick_x = tip[0] + (tip[0] - base[0]) * FINGER_EXTEND
+                            raw_stick_y = tip[1] + (tip[1] - base[1]) * FINGER_EXTEND
+                            previous_stick = stick_state.get(finger_id)
+                            if (
+                                previous_stick is None
+                                or now - previous_stick[2] > 0.25
+                            ):
+                                stick_x, stick_y, stick_vy = (
+                                    raw_stick_x,
+                                    raw_stick_y,
+                                    0.0,
+                                )
+                            else:
+                                previous_x, previous_y, previous_time = previous_stick
+                                stick_x = (
+                                    SMOOTHING * previous_x
+                                    + (1 - SMOOTHING) * raw_stick_x
+                                )
+                                stick_y = (
+                                    SMOOTHING * previous_y
+                                    + (1 - SMOOTHING) * raw_stick_y
+                                )
+                                stick_vy = (stick_y - previous_y) / max(
+                                    now - previous_time,
+                                    1e-3,
+                                )
+                            stick_state[finger_id] = (stick_x, stick_y, now)
+                            color_index = hand_index
+                            emit(
+                                (
+                                    "stick",
+                                    finger_id,
+                                    stick_x,
+                                    stick_y,
+                                    stick_vy,
+                                    color_index,
+                                )
+                            )
+
+            for finger_id in list(state):
+                if finger_id not in seen:
+                    del state[finger_id]
+                    stick_state.pop(finger_id, None)
+                    curl_states.pop(finger_id, None)
+                    emit(("gone", finger_id))
+
+            if SHOW_PREVIEW:
+                h, w = frame.shape[:2]
+                for finger_id, (x, y, _) in state.items():
+                    color = (
+                        (0, 255, 255)
+                        if curl_states.get(finger_id, False)
+                        else (0, 255, 0)
+                    )
+                    cv2.circle(frame, (int(x * w), int(y * h)), 10, color, 2)
+                cv2.imshow("Air Piano camera", frame)
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
+    finally:
+        for finger_id in state:
+            emit(("gone", finger_id))
+        cap.release()
+        hands.close()
+        if SHOW_PREVIEW:
+            cv2.destroyAllWindows()
+
+
+def start_detector(emit):
+    """Called by the interface. Starts the camera worker and returns right away."""
+    stop = threading.Event()
+    thread = threading.Thread(target=_run, args=(emit, stop), daemon=True)
+    thread.start()
+    atexit.register(stop.set)
+    return thread

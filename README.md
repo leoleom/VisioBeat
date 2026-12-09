@@ -14,13 +14,12 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e .
-python -m visiobeat
+python -m visiobeat.run_piano
 ```
 
-On Windows, activate the environment with `.venv\Scripts\activate`.
-
-The starter window uses PySide6. Camera capture, hand tracking, and piano sound
-are planned modules; they are not implemented yet.
+On Windows, activate the environment with `.venv\Scripts\activate` and run
+`python -m visiobeat.run_piano`. The interface uses the webcam to trigger the
+existing on-screen piano keys.
 
 ## Project layout
 
@@ -30,7 +29,13 @@ assets/
   images/      Application and instrument images
 src/
   visiobeat/
+<<<<<<< Updated upstream
     __init__.py
+=======
+    app.py     Placeholder application window
+    hand_tracking.py  MediaPipe two-hand landmark tracking
+    piano.py   Full 88-key piano layout and note mapping
+>>>>>>> Stashed changes
     __main__.py
     app.py     Application window and entry point
     interface_demo.py
@@ -39,10 +44,9 @@ tests/         Automated tests
 
 ## VisioBeat interface
 
-The interface supports mouse and computer-keyboard input for Drums and Piano.
-You can switch instruments, record a performance, replay it, and save it as
-a WAV file. Camera detection is pending. A simulated snare hit is available
-for testing the gesture input hook.
+The interface supports mouse, computer-keyboard, and webcam input for Drums
+and Piano. You can switch instruments, record a performance, replay it, and
+save it as a WAV file. A simulated snare hit is available for testing.
 
 ### Run the interface
 
@@ -50,7 +54,8 @@ From the repository root, run:
 
 ```powershell
 python -m pip install pygame
-python .\src\interface_demo.py
+.venv\Scripts\activate
+python -m visiobeat.run_piano
 ```
 
 ### Test the gesture input hook
