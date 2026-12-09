@@ -49,6 +49,14 @@ INK = "#10221C"
 WHITE_KEY = "#FBF8F2"
 BLACK_KEY = "#1A2133"
 
+# CAMERA: tuning for hand-tracked drumsticks
+CAM_MARGIN_X, CAM_MARGIN_Y = 0.08, 0.10  # middle of the camera view maps to the stage,
+                                         # so you don't have to reach the frame edges
+STRIKE_SPEED = 1.0       # min downward speed (camera heights/sec) to count as a hit
+REARM_SPEED = -0.2       # moving up faster than this re-arms a drum after a hit
+STRIKE_COOLDOWN = 0.10   # seconds before the same drum can be hit again by camera
+STICK_COLORS = (PEACH, LAV, ACCENT, PINK)
+
 
 def note_name(midi_note):
     return f"{NOTE_NAMES[midi_note % 12]}{midi_note // 12 - 1}"
@@ -364,11 +372,11 @@ class ProgressBar(tk.Canvas):
             round_rect(self, 0, 0, filled, self.ph, self.ph / 2, fill=ACCENT, outline="")
 
 
-def make_input_badge(parent):
+def make_input_badge(parent, camera_on=False):
     """Header read-out of the ways to play: mouse, keys, and (soon) camera."""
     f = tkfont.Font(family="Segoe UI", size=10, weight="bold")
     f_soon = tkfont.Font(family="Segoe UI", size=7, weight="bold")
-    items = (("Mouse", icon_mouse, True), ("Keys", icon_keyboard, True), ("Camera", icon_camera, False))
+    items = (("Mouse", icon_mouse, True), ("Keys", icon_keyboard, True), ("Camera", icon_camera, camera_on))
     pad, gap, h = 16, 20, 38
     soon_w = f_soon.measure("SOON") + 12
 
@@ -704,7 +712,7 @@ def main(start_detector=None):
     wordmark.create_text(4, 45, text="tap · play · record", anchor="w", fill=MUTED,
                          font=("Segoe UI", 9))
     wordmark.pack(side="left", padx=(12, 0))
-    make_input_badge(header).pack(side="right")
+    make_input_badge(header, start_detector is not None).pack(side="right")
 
     # ── bottom rows first so they never get squeezed out ──
     transport = tk.Frame(root, bg=BG)
@@ -1029,17 +1037,76 @@ def main(start_detector=None):
 
     gesture_events = SimpleQueue()
 
+    # CAMERA: drumsticks tracked by the detector are drawn on the stage, and a
+    # downward flick over a drum/key plays it (uses the same hit_tests as the mouse).
+    sticks = {}        # stick id -> position, colour, armed state
+    last_strike = {}   # sound id -> time of the last camera hit
+
+    def camera_to_stage(x, y):
+        w, h = stage.winfo_width(), stage.winfo_height()
+        nx = (x - CAM_MARGIN_X) / (1 - 2 * CAM_MARGIN_X)
+        ny = (y - CAM_MARGIN_Y) / (1 - 2 * CAM_MARGIN_Y)
+        return max(0.0, min(1.0, nx)) * w, max(0.0, min(1.0, ny)) * h
+
+    def sound_under(px, py):
+        for sound_id, test in hit_tests:
+            if test(px, py):
+                return sound_id
+        return None
+
+    def handle_stick(stick_id, x, y, vy, color_index):
+        px, py = camera_to_stage(x, y)
+        now = time.perf_counter()
+        stick = sticks.setdefault(stick_id, {"disarmed": set(), "flash": 0.0})
+        stick.update(px=px, py=py, seen=now, color=STICK_COLORS[color_index % len(STICK_COLORS)])
+
+        target = sound_under(px, py)
+        # a drum can fire again once the stick leaves it or moves back up
+        stick["disarmed"] = {s for s in stick["disarmed"] if s == target and vy >= REARM_SPEED}
+        if (target is not None and target not in stick["disarmed"]
+                and vy > STRIKE_SPEED
+                and now - last_strike.get(target, 0.0) > STRIKE_COOLDOWN):
+            last_strike[target] = now
+            stick["disarmed"].add(target)
+            stick["flash"] = now
+            play_sound(target)
+
+    def draw_sticks():
+        stage.delete("stick")
+        now = time.perf_counter()
+        w = stage.winfo_width()
+        for stick_id in [k for k, s in sticks.items() if now - s["seen"] > 0.5]:
+            del sticks[stick_id]  # detector stopped reporting it
+        for stick in sticks.values():
+            x, y, col = stick["px"], stick["py"], stick["color"]
+            lean = 52 if x > w / 2 else -52  # stick leans away from the centre
+            stage.create_line(x + lean, y - 104, x, y, fill=INK, width=11,
+                              capstyle="round", tags="stick")
+            stage.create_line(x + lean, y - 104, x, y, fill=col, width=6,
+                              capstyle="round", tags="stick")
+            stage.create_oval(x - 11, y - 11, x + 11, y + 11, fill="#FFFFFF",
+                              outline=col, width=3, tags="stick")
+            if now - stick["flash"] < 0.15:  # ring pops out on a hit
+                stage.create_oval(x - 24, y - 24, x + 24, y + 24, outline=col,
+                                  width=3, tags="stick")
+
     def process_gestures():
         # Limit each poll so a burst of detections cannot stall the UI.
         for _ in range(32):
             try:
-                sound_id = gesture_events.get_nowait()
+                event = gesture_events.get_nowait()
             except Empty:
                 break
 
-            if isinstance(sound_id, (str, int)) and sound_id in sounds:
-                play_sound(sound_id)
+            if isinstance(event, tuple):
+                if event[0] == "stick":
+                    handle_stick(*event[1:])
+                elif event[0] == "gone":
+                    sticks.pop(event[1], None)
+            elif isinstance(event, (str, int)) and event in sounds:
+                play_sound(event)
 
+        draw_sticks()
         root.after(16, process_gestures)
 
     def simulate_snare(event):
