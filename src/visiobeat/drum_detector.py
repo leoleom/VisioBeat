@@ -12,9 +12,9 @@ Events sent through emit() (all thread-safe, plain tuples):
     ("gone", stick_id)
         that stick/hand left the camera view
 
-Usage (see run_drums.py):
-    from interface_demo import main
-    from drum_detector import start_detector
+Usage:
+    from visiobeat.interface import main
+    from visiobeat.drum_detector import start_detector
     main(start_detector)
 """
 import atexit

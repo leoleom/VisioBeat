@@ -1,5 +1,5 @@
 """Launch the VisioBeat interface with camera piano detection attached."""
-from .piano_detector import start_detector
+from .main_detector import start_detector
 from .interface import main
 
 

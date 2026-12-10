@@ -53,13 +53,13 @@ def _run(emit, stop):
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if not cap.isOpened():
-        print(f"[piano_detector] Could not open camera {CAM_INDEX}")
+        print(f"Could not open camera {CAM_INDEX}")
         cap.release()
         hands.close()
         return
 
-    state = {}
-    stick_state = {}
+    state = {}                                              
+    stick_state = {}                                        # index diner's stick position and velocity state
     curl_states = {}
     try:
         while not stop.is_set():
@@ -118,21 +118,28 @@ def _run(emit, stop):
                         emit(("finger", finger_id, x, y, curled, channel_index))
 
                         if finger_name == "index":
-                            base = landmarks[base_id]
-                            raw_stick_x = tip[0] + (tip[0] - base[0]) * FINGER_EXTEND
-                            raw_stick_y = tip[1] + (tip[1] - base[1]) * FINGER_EXTEND
-                            previous_stick = stick_state.get(finger_id)
+                            base = landmarks[base_id]                                                       # get the base joint coordinates
+                            raw_stick_x = tip[0] + (tip[0] - base[0]) * FINGER_EXTEND                       # extend the stick position based on the tip and base joint coordinates
+                            raw_stick_y = tip[1] + (tip[1] - base[1]) * FINGER_EXTEND                           
+                            previous_stick = stick_state.get(finger_id)                                     # retrieve the previous stick state for this finger
                             if (
-                                previous_stick is None
+                                previous_stick is None                                                      
                                 or now - previous_stick[2] > 0.25
                             ):
-                                stick_x, stick_y, stick_vy = (
-                                    raw_stick_x,
+                                
+                                 # reset stick position and velocity 
+                                 # if no previous stick state or previous state is old 
+                                stick_x, stick_y, stick_vy = (                                             
+                                    raw_stick_x,                                                            
                                     raw_stick_y,
                                     0.0,
                                 )
+
                             else:
-                                previous_x, previous_y, previous_time = previous_stick
+                                previous_x, previous_y, previous_time = previous_stick                       # retrieve the previous stick position and time
+
+                                """ Smooth the stick position by controlling previous position and 
+                                current position with a smoothing factor."""
                                 stick_x = (
                                     SMOOTHING * previous_x
                                     + (1 - SMOOTHING) * raw_stick_x
@@ -141,12 +148,15 @@ def _run(emit, stop):
                                     SMOOTHING * previous_y
                                     + (1 - SMOOTHING) * raw_stick_y
                                 )
-                                stick_vy = (stick_y - previous_y) / max(
+                                stick_vy = (stick_y - previous_y) / max(                                       # calculate vertical velocity of stick; bigger value means faster movement downwards
                                     now - previous_time,
                                     1e-3,
                                 )
-                            stick_state[finger_id] = (stick_x, stick_y, now)
+                            stick_state[finger_id] = (stick_x, stick_y, now)                                   # save current stick state for this finger
                             color_index = hand_index
+
+                            # sends the stick position, velocity, and color index 
+                            # to the interface for rendering
                             emit(
                                 (
                                     "stick",
@@ -158,12 +168,13 @@ def _run(emit, stop):
                                 )
                             )
 
+            """ Send a "gone" event for each finger that is no longer detected. """
             for finger_id in list(state):
                 if finger_id not in seen:
                     del state[finger_id]
-                    stick_state.pop(finger_id, None)
-                    curl_states.pop(finger_id, None)
-                    emit(("gone", finger_id))
+                    stick_state.pop(finger_id, None)        # erase the stick's history
+                    curl_states.pop(finger_id, None)        
+                    emit(("gone", finger_id))               # tell the interface that this finger is gone
 
             if SHOW_PREVIEW:
                 h, w = frame.shape[:2]

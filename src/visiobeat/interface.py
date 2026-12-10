@@ -26,7 +26,6 @@ from pygame import error as pygame_error, mixer
 from .piano import PianoPressDebouncer
 
 RATE = 22050
-# Drum kit, same layout as the camera (Air Drums) version.
 # Pads run left -> right on keys A S D F G; the kick lives on Space.
 PADS = ("Hi-Hat", "Snare", "Tom", "Floor Tom", "Crash")
 KICK = "Kick"
@@ -67,7 +66,7 @@ BLACK_KEY = "#1A2133"
 # CAMERA: tuning for hand-tracked drumsticks
 CAM_MARGIN_X, CAM_MARGIN_Y = 0.08, 0.10  # middle of the camera view maps to the stage,
                                          # so you don't have to reach the frame edges
-STRIKE_SPEED = 1.0       # min downward speed (camera heights/sec) to count as a hit
+STRIKE_SPEED = 1.0       # min downward speed (camera heights/sec) to count as a hit for drums
 REARM_SPEED = -0.2       # moving up faster than this re-arms a drum after a hit
 STRIKE_COOLDOWN = 0.10   # seconds before the same drum can be hit again by camera
 STICK_COLORS = (PEACH, LAV, ACCENT, PINK)
@@ -1159,11 +1158,16 @@ def main(start_detector=None):
     last_strike = {}   # sound id -> time of the last camera hit
 
     def camera_to_stage(x, y):
-        w, h = stage.winfo_width(), stage.winfo_height()
+        w, h = stage.winfo_width(), stage.winfo_height()                 # convert camera coordinates (0..1) to stage coordinates (pixels)
+
+        # Disregard outer edges of camera frame; not part of the stage 
         nx = (x - CAM_MARGIN_X) / (1 - 2 * CAM_MARGIN_X)
         ny = (y - CAM_MARGIN_Y) / (1 - 2 * CAM_MARGIN_Y)
-        return max(0.0, min(1.0, nx)) * w, max(0.0, min(1.0, ny)) * h
 
+        return max(0.0, min(1.0, nx)) * w, max(0.0, min(1.0, ny)) * h    # Middle of the camera frame is the centre of the stage
+
+
+    # Checks if a stick is over a drum or piano key, and returns the sound id if so.
     def sound_under(px, py):
         for sound_id, test in hit_tests:
             if test(px, py):
@@ -1171,13 +1175,14 @@ def main(start_detector=None):
         return None
 
     def handle_stick(stick_id, x, y, vy, color_index):
-        px, py = camera_to_stage(x, y)
-        now = time.perf_counter()
-        stick = sticks.setdefault(stick_id, {"disarmed": set(), "flash": 0.0})
+        px, py = camera_to_stage(x, y)                                                                          # camera coordinates (0..1) to stage coordinates (pixels)
+        now = time.perf_counter()                                                                               # current time in seconds (float)
+        stick = sticks.setdefault(stick_id, {"disarmed": set(), "flash": 0.0})                                  # saves the stick's last position, colour, and which drums it has already hit
         stick.update(px=px, py=py, seen=now, color=STICK_COLORS[color_index % len(STICK_COLORS)])
 
         target = sound_under(px, py)
-        # a drum can fire again once the stick leaves it or moves back up
+
+        # remembers which drums have been hit and only allows a new hit if the stick is moving down fast enough
         stick["disarmed"] = {s for s in stick["disarmed"] if s == target and vy >= REARM_SPEED}
         if (target is not None and target not in stick["disarmed"]
                 and vy > STRIKE_SPEED
@@ -1249,7 +1254,7 @@ def main(start_detector=None):
                 break
 
             if isinstance(event, tuple):
-                if event[0] == "stick":
+                if event[0] == "stick":                             # stick_id, x, y, vy, color_index; received from the detector that tracks drumsticks
                     if instrument.get() == "Drums":
                         handle_stick(*event[1:])
                 elif event[0] == "finger":
