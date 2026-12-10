@@ -1,31 +1,12 @@
-"""
-Camera piano hand tracker for VisioBeat.
+"""Shared webcam tracking for piano fingers and drumsticks."""
 
-Tracks fingertips with the webcam and streams their positions to the interface,
-which draws them on the keys and decides which piano key was hit.
-This module makes no sound and knows nothing about the piano layout.
-
-Events sent through emit():
-    ("stick", stick_id, x, y, vy, color_index)
-        index-finger motion for the drum mode
-    ("finger", finger_id, x, y, curled, channel_index)
-        fingertip position and curl state for piano mode
-    ("gone", stick_id)
-        that fingertip/hand left the camera view
-
-Usage (see run_piano.py):
-    from visiobeat.interface import main
-    from visiobeat.piano_detector import start_detector
-    main(start_detector)
-"""
 import atexit
+from math import acos, degrees, sqrt
 import threading
 import time
 
 import cv2
 import mediapipe as mp
-
-from .piano import FINGER_JOINTS, finger_is_curled
 
 # ---------------- Settings ----------------
 CAM_INDEX = 0
@@ -35,6 +16,36 @@ SHOW_PREVIEW = False  # True = also open a separate camera window (debugging)
 SMOOTHING = 0.35
 PIANO_SMOOTHING = 0.65
 FINGER_EXTEND = 0.4
+
+FINGER_JOINTS = (
+    ("thumb", 2, 3, 4),
+    ("index", 5, 6, 8),
+    ("middle", 9, 10, 12),
+    ("ring", 13, 14, 16),
+    ("pinky", 17, 18, 20),
+)
+
+
+def finger_is_curled(
+    landmarks: tuple[tuple[float, float, float], ...],
+    mcp_id: int,
+    pip_id: int,
+    tip_id: int,
+    was_curled: bool = False,
+) -> bool:
+    mcp, pip, tip = landmarks[mcp_id], landmarks[pip_id], landmarks[tip_id]
+    first = tuple(mcp[axis] - pip[axis] for axis in range(3))
+    second = tuple(tip[axis] - pip[axis] for axis in range(3))
+    first_length = sqrt(sum(value * value for value in first))
+    second_length = sqrt(sum(value * value for value in second))
+    if first_length == 0 or second_length == 0:
+        return was_curled
+
+    cosine = sum(a * b for a, b in zip(first, second))
+    cosine /= first_length * second_length
+    angle = degrees(acos(max(-1.0, min(1.0, cosine))))
+    threshold = 155 if was_curled else 140
+    return angle < threshold
 
 
 def _run(emit, stop):

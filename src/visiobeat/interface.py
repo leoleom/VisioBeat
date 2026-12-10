@@ -1,6 +1,5 @@
 import math
 import os
-import random
 import sys
 import time
 import tkinter as tk
@@ -23,24 +22,19 @@ if is_wsl:
 
 from pygame import error as pygame_error, mixer
 
-from .piano import PianoPressDebouncer
+from .drums import DRUMS, DRUM_KEYS, DrumHitTracker, make_drum_sound
+from .piano import (
+    BLACK_AFTER,
+    PIANO_KEYS,
+    SCALES,
+    WHITE_SEMIS,
+    PianoPressDebouncer,
+    make_piano_sound,
+    make_sustain_sound,
+    note_name,
+)
 
 RATE = 22050
-# Pads run left -> right on keys A S D F G; the kick lives on Space.
-PADS = ("Hi-Hat", "Snare", "Tom", "Floor Tom", "Crash")
-KICK = "Kick"
-DRUMS = PADS + (KICK,)
-SCALES = {
-    "C Major": (0, 2, 4, 5, 7, 9, 11, 12),
-    "C Minor": (0, 2, 3, 5, 7, 8, 10, 12),
-}
-NOTE_NAMES = ("C", "D♭", "D", "E♭", "E", "F", "G♭", "G", "A♭", "A", "B♭", "B")
-
-# Keyboard shortcuts (play without the mouse)
-DRUM_KEYS = {"Hi-Hat": "a", "Snare": "s", "Tom": "d", "Floor Tom": "f", "Crash": "g", "Kick": "space"}
-PIANO_KEYS = "awsedftgyhujk"  # C … C, one octave (13 semitones)
-WHITE_SEMIS = (0, 2, 4, 5, 7, 9, 11, 12)
-BLACK_AFTER = {1: 0, 3: 1, 6: 3, 8: 4, 10: 5}  # semitone -> white key it follows
 
 # Virtual canvas size used to lay out the drum kit
 V_W, V_H = 1000, 470
@@ -66,14 +60,7 @@ BLACK_KEY = "#1A2133"
 # CAMERA: tuning for hand-tracked drumsticks
 CAM_MARGIN_X, CAM_MARGIN_Y = 0.08, 0.10  # middle of the camera view maps to the stage,
                                          # so you don't have to reach the frame edges
-STRIKE_SPEED = 1.0       # min downward speed (camera heights/sec) to count as a hit for drums
-REARM_SPEED = -0.2       # moving up faster than this re-arms a drum after a hit
-STRIKE_COOLDOWN = 0.10   # seconds before the same drum can be hit again by camera
 STICK_COLORS = (PEACH, LAV, ACCENT, PINK)
-
-
-def note_name(midi_note):
-    return f"{NOTE_NAMES[midi_note % 12]}{midi_note // 12 - 1}"
 
 
 def fmt_time(seconds):
@@ -81,76 +68,6 @@ def fmt_time(seconds):
 
 
 # ── Audio (unchanged) ──────────────────────────────────────────────────────
-def make_sound(sound_id):
-    """Create a drum sample or keyboard note from its sound ID."""
-    duration = {
-        "Kick": 0.24,
-        "Snare": 0.19,
-        "Hi-Hat": 0.09,
-        "Tom": 0.32,
-        "Floor Tom": 0.42,
-        "Crash": 0.90,
-    }.get(sound_id, 0.40)
-    count = round(duration * RATE)
-    samples = array("h")
-    last_noise = 0.0
-
-    for i in range(count):
-        t = i / RATE
-
-        if isinstance(sound_id, int):
-            frequency = 440 * 2 ** ((sound_id - 69) / 12)
-            phase = math.tau * frequency * t
-            signal = (math.sin(phase) + 0.22 * math.sin(2 * phase))
-            signal *= 0.65 * math.exp(-8 * t)
-        elif sound_id == "Kick":
-            phase = math.tau * (68 * t + 2.2 * (1 - math.exp(-50 * t)))
-            body = math.sin(phase) * math.exp(-15 * t)
-            attack = math.sin(math.tau * 370 * t) * math.exp(-60 * t)
-            signal = 0.70 * body + 0.26 * attack
-        elif sound_id in ("Tom", "Floor Tom"):
-            pitch, decay = (170, 9) if sound_id == "Tom" else (108, 7)
-            phase = math.tau * (pitch * t + 0.02 * pitch * (1 - math.exp(-25 * t)))
-            body = math.sin(phase) * math.exp(-decay * t)
-            click = random.uniform(-1, 1) * math.exp(-140 * t)
-            signal = 0.78 * body + 0.16 * click
-        else:
-            noise = random.uniform(-1, 1)
-            bright_noise = (noise - last_noise) / 2
-            last_noise = noise
-
-            if sound_id == "Snare":
-                body = math.sin(math.tau * 185 * t) * math.exp(-40 * t)
-                signal = 0.60 * noise * math.exp(-22 * t) + 0.26 * body
-            elif sound_id == "Hi-Hat":
-                signal = 0.55 * bright_noise * math.exp(-60 * t)
-            else:  # Crash: bright splash that rings out
-                signal = 0.50 * bright_noise * (1 + 1.4 * math.exp(-25 * t)) * math.exp(-3.6 * t)
-
-        fade = min(i / 30, (count - 1 - i) / 70, 1)
-        samples.append(round(26000 * max(-1.0, min(1.0, signal)) * fade))
-
-    return mixer.Sound(buffer=samples.tobytes())
-
-
-def make_sustain_sound(midi_note):
-    """Create a seamless loop tone used while a camera finger holds a key."""
-    frequency = 440 * 2 ** ((midi_note - 69) / 12)
-    cycle_samples = max(8, round(RATE / frequency))
-    samples = array("h")
-    harmonics = (1.0, 0.42, 0.22, 0.12, 0.07, 0.04)
-
-    for index in range(cycle_samples * 16):
-        phase = math.tau * (index % cycle_samples) / cycle_samples
-        signal = sum(
-            amplitude * math.sin(phase * harmonic)
-            for harmonic, amplitude in enumerate(harmonics, start=1)
-        )
-        samples.append(round(7000 * signal))
-
-    return mixer.Sound(buffer=samples.tobytes())
-
-
 def render_take(take, sounds):
     """Mix timed events into mono 16-bit audio for replay and WAV export."""
     clips = [
@@ -704,9 +621,11 @@ def main(start_detector=None):
     root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
     root.option_add("*TCombobox*Listbox.selectForeground", INK)
 
-    sounds = {label: make_sound(label) for label in DRUMS}
-    sounds.update({note: make_sound(note) for note in range(48, 85)})
-    sustain_sounds = {note: make_sustain_sound(note) for note in range(48, 85)}
+    sounds = {label: make_drum_sound(label, RATE) for label in DRUMS}
+    sounds.update({note: make_piano_sound(note, RATE) for note in range(48, 85)})
+    sustain_sounds = {
+        note: make_sustain_sound(note, RATE) for note in range(48, 85)
+    }
 
     instrument = tk.StringVar(value="Drums")
     scale = tk.StringVar(value="C Major")
@@ -1155,7 +1074,7 @@ def main(start_detector=None):
     # downward flick over a drum/key plays it (uses the same hit_tests as the mouse).
     sticks = {}        # stick id -> position, colour, armed state
     finger_points = {}
-    last_strike = {}   # sound id -> time of the last camera hit
+    drum_hit_tracker = DrumHitTracker()
 
     def camera_to_stage(x, y):
         w, h = stage.winfo_width(), stage.winfo_height()                 # convert camera coordinates (0..1) to stage coordinates (pixels)
@@ -1177,18 +1096,11 @@ def main(start_detector=None):
     def handle_stick(stick_id, x, y, vy, color_index):
         px, py = camera_to_stage(x, y)                                                                          # camera coordinates (0..1) to stage coordinates (pixels)
         now = time.perf_counter()                                                                               # current time in seconds (float)
-        stick = sticks.setdefault(stick_id, {"disarmed": set(), "flash": 0.0})                                  # saves the stick's last position, colour, and which drums it has already hit
+        stick = sticks.setdefault(stick_id, {"flash": 0.0})
         stick.update(px=px, py=py, seen=now, color=STICK_COLORS[color_index % len(STICK_COLORS)])
 
         target = sound_under(px, py)
-
-        # remembers which drums have been hit and only allows a new hit if the stick is moving down fast enough
-        stick["disarmed"] = {s for s in stick["disarmed"] if s == target and vy >= REARM_SPEED}
-        if (target is not None and target not in stick["disarmed"]
-                and vy > STRIKE_SPEED
-                and now - last_strike.get(target, 0.0) > STRIKE_COOLDOWN):
-            last_strike[target] = now
-            stick["disarmed"].add(target)
+        if drum_hit_tracker.update(stick_id, target, vy, now):
             stick["flash"] = now
             play_sound(target)
 
@@ -1198,6 +1110,7 @@ def main(start_detector=None):
         w = stage.winfo_width()
         for stick_id in [k for k, s in sticks.items() if now - s["seen"] > 0.5]:
             del sticks[stick_id]  # detector stopped reporting it
+            drum_hit_tracker.release(stick_id)
         for stick in sticks.values():
             x, y, col = stick["px"], stick["py"], stick["color"]
             lean = 52 if x > w / 2 else -52  # stick leans away from the centre
@@ -1261,6 +1174,7 @@ def main(start_detector=None):
                     handle_piano_finger(*event[1:])
                 elif event[0] == "gone":
                     sticks.pop(event[1], None)
+                    drum_hit_tracker.release(event[1])
                     finger_points.pop(event[1], None)
                     release_piano_finger(event[1])
             elif isinstance(event, (str, int)) and event in sounds:
